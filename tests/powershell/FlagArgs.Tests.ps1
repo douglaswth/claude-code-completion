@@ -125,6 +125,7 @@ Describe 'Flag argument completion' {
         $results = Get-CompletionText 'claude --permission-mode '
         $results | Should -Contain 'auto'
         $results | Should -Contain 'default'
+        $results | Should -Contain 'manual'
         $results | Should -Contain 'plan'
     }
 
@@ -140,6 +141,7 @@ Describe 'Flag argument completion' {
         $results | Should -Contain 'low'
         $results | Should -Contain 'medium'
         $results | Should -Contain 'high'
+        $results | Should -Contain 'xhigh'
         $results | Should -Contain 'max'
     }
 

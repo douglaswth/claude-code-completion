@@ -63,6 +63,7 @@ function test_permission_mode_completes_choices() {
     result="$(simulate_completion "claude --permission-mode ")"
     assert_contains "auto" "$result"
     assert_contains "default" "$result"
+    assert_contains "manual" "$result"
     assert_contains "plan" "$result"
 }
 
@@ -80,6 +81,7 @@ function test_effort_completes_levels() {
     assert_contains "low" "$result"
     assert_contains "medium" "$result"
     assert_contains "high" "$result"
+    assert_contains "xhigh" "$result"
     assert_contains "max" "$result"
 }
 

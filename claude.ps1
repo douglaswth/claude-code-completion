@@ -620,7 +620,7 @@ function global:_ClaudeCompleteFlagArg {
             }
         }
         '--permission-mode' {
-            @('acceptEdits', 'auto', 'bypassPermissions', 'default', 'dontAsk', 'plan') |
+            @('acceptEdits', 'auto', 'bypassPermissions', 'default', 'dontAsk', 'manual', 'plan') |
                 Where-Object { $_ -like "$WordToComplete*" } | ForEach-Object {
                     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
                 }
@@ -638,7 +638,7 @@ function global:_ClaudeCompleteFlagArg {
                 }
         }
         '--effort' {
-            @('low', 'medium', 'high', 'max') |
+            @('low', 'medium', 'high', 'xhigh', 'max') |
                 Where-Object { $_ -like "$WordToComplete*" } | ForEach-Object {
                     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
                 }
