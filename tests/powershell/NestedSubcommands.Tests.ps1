@@ -7,7 +7,18 @@ BeforeAll {
     . $PSScriptRoot/TestHelper.ps1
     Initialize-ClaudeTests
 
-    New-MockClaude @{
+    $twinPage = @'
+Usage: claude twin <command> [options]
+
+Commands:
+  run               Prints this page again
+  own               Has a page of its own
+
+Options:
+  --twin-key <path> Key shared by every subcommand
+'@
+
+    $responses = @{
         '--version' = '1.0.0 (Claude Code)'
         '--help' = @'
 Usage: claude [options] [command] [prompt]
@@ -20,6 +31,7 @@ Commands:
   deep                           Four-level nesting probe
   mcp                            Configure MCP servers
   plugin                         Manage plugins
+  twin                           Prints one page for several commands
 '@
         'plugin --help' = @'
 Usage: claude plugin [options] [command]
@@ -132,7 +144,24 @@ Options:
   -h, --help            Display help
   --bottom-flag         A flag only the deepest node has
 '@
+        'twin --help' = $twinPage
+        'twin run --help' = $twinPage
+        'twin run own --help' = $twinPage
+        'twin own --help' = @'
+Usage: claude twin own [options] [command]
+
+Commands:
+  run               Prints this page again
+  own               Has a page of its own
+
+Options:
+  --own-flag        A flag only this page lists
+'@
     }
+    # The root page again, for a bundled name this CLI does not know.
+    $responses['gone-runner --help'] = $responses['--help']
+    $responses['gone-runner plugin --help'] = $responses['--help']
+    New-MockClaude $responses
 
     $env:XDG_CACHE_HOME = $TestDrive
 
@@ -140,6 +169,7 @@ Options:
     # and a later assignment would not be seen by it.
     $script:ClaudeExtraSubcommands = @(
         [pscustomobject]@{ Name='hidden-runner'; Description='Run a hidden runner' }
+        [pscustomobject]@{ Name='gone-runner'; Description='A bundled name this CLI does not know' }
     )
 }
 
@@ -253,6 +283,40 @@ Describe 'Pruning' {
     It 'does not publish the raw help staging dir' {
         Get-CompletionText 'claude plugin ' | Out-Null
         Join-Path (_ClaudeCacheDir) '.raw' | Should -Not -Exist
+    }
+}
+
+Describe 'Help pages repeated from the parent' {
+    # Some commands print their parent's page for `--help`. That page
+    # describes the parent, so its Commands: section must not be read as the
+    # child's own.
+
+    It 'offers no subcommands for a repeated page' {
+        Get-CompletionText 'claude twin run ' | Should -BeNullOrEmpty
+    }
+
+    It 'keeps the flags of a repeated page' {
+        Get-CompletionText 'claude twin run -' | Should -Contain '--twin-key'
+    }
+
+    It 'keeps the same subcommands listed on a different page' {
+        # Only the whole page counts: a group that happens to list the same
+        # names as its parent still has a page of its own.
+        $results = Get-CompletionText 'claude twin own '
+        $results | Should -Contain 'run'
+        $results | Should -Contain 'own'
+    }
+
+    It 'stops the walk at a repeated page' {
+        Get-CompletionText 'claude twin ' | Out-Null
+        Join-Path (_ClaudeCacheDir) 'twin_run_flags' | Should -Exist
+        Join-Path (_ClaudeCacheDir) 'twin_run_own_flags' | Should -Not -Exist
+    }
+
+    It 'does not repeat the root under an unknown bundled subcommand' {
+        # An older CLI answers `--help` for a name it lacks with the root page.
+        Get-CompletionText 'claude gone-runner ' | Should -BeNullOrEmpty
+        Join-Path (_ClaudeCacheDir) 'gone-runner_plugin_flags' | Should -Not -Exist
     }
 }
 

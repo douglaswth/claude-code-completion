@@ -4,7 +4,7 @@
 # Cache schema version. Bump on any change to bundled-flag data, sidecar
 # file format, or cache layout. Bumps invalidate existing caches for the
 # same CLI version.
-$script:ClaudeCacheVersion = 12
+$script:ClaudeCacheVersion = 13
 
 # Maximum concurrent `claude ... --help` probes during a cache build. Each is
 # a Node cold start, so the per-level fan-out is batched rather than unbounded.
@@ -16,7 +16,7 @@ $script:ClaudeProbeConcurrency = $null
 # it exists so a pathological help output can never spin the build forever.
 $script:ClaudeMaxDepth = 6
 
-# Bundled flags last extended through CHANGELOG version: 2.1.321
+# Bundled flags last extended through CHANGELOG version: 2.1.354
 # (The skill at .claude/skills/refresh-bundled-flags/ updates this marker.)
 #
 # Each entry has fields: Scope, Name, TakesArg, ArgType, Description
@@ -39,6 +39,7 @@ $script:ClaudeMaxDepth = 6
 $script:ClaudeExtraSubcommands = @(
     [pscustomobject]@{ Name='daemon'; Description='Manage the background session daemon' }
     [pscustomobject]@{ Name='remote-control'; Description='Control local sessions from claude.ai/code or the Claude mobile app' }
+    [pscustomobject]@{ Name='self-hosted-agent-proxy'; Description='Run the self-hosted agent proxy (Linux only)' }
     [pscustomobject]@{ Name='self-hosted-runner'; Description='Run a self-hosted Claude Code runner' }
 )
 
@@ -51,6 +52,7 @@ $script:ClaudeExtraFlags = @(
     [pscustomobject]@{ Scope='_root'; Name='--bg'; TakesArg='none'; ArgType='none'; Description='Run the session in the background' }
     [pscustomobject]@{ Scope='_root'; Name='--capacity'; TakesArg='required'; ArgType='unknown'; Description='Max concurrent sessions for --remote-control' }
     [pscustomobject]@{ Scope='_root'; Name='--channels'; TakesArg='required'; ArgType='unknown'; Description='Approved channel servers for this session' }
+    [pscustomobject]@{ Scope='_root'; Name='--correlation-id'; TakesArg='required'; ArgType='unknown'; Description='ID passed to the self-hosted runner spawn-runner hook (with --environment)' }
     [pscustomobject]@{ Scope='_root'; Name='--cowork'; TakesArg='none'; ArgType='none'; Description='Enable co-worker mode (user-scope only)' }
     [pscustomobject]@{ Scope='_root'; Name='--create-session-in-dir'; TakesArg='none'; ArgType='none'; Description='Pre-create a session in the current directory (--remote-control)' }
     [pscustomobject]@{ Scope='_root'; Name='--dangerously-load-development-channels'; TakesArg='none'; ArgType='none'; Description='Allow loading MCP channel servers not on the approved allowlist' }
@@ -59,6 +61,7 @@ $script:ClaudeExtraFlags = @(
     [pscustomobject]@{ Scope='_root'; Name='--handle-uri'; TakesArg='required'; ArgType='unknown'; Description='Handle a URI (used by OS protocol handler registration)' }
     [pscustomobject]@{ Scope='_root'; Name='--max-thinking-tokens'; TakesArg='required'; ArgType='unknown'; Description='Maximum thinking tokens budget' }
     [pscustomobject]@{ Scope='_root'; Name='--max-turns'; TakesArg='required'; ArgType='unknown'; Description='Maximum agentic turns in non-interactive mode (only with --print)' }
+    [pscustomobject]@{ Scope='_root'; Name='--metadata'; TakesArg='required'; ArgType='unknown'; Description='Label the session for the spawn-runner hook, as key=value (with --environment)' }
     [pscustomobject]@{ Scope='_root'; Name='--multi-turn'; TakesArg='none'; ArgType='none'; Description='Enable multi-turn conversation mode' }
     [pscustomobject]@{ Scope='_root'; Name='--multi-turn-context'; TakesArg='required'; ArgType='unknown'; Description='Context for multi-turn mode' }
     [pscustomobject]@{ Scope='_root'; Name='--multi-turn-model'; TakesArg='required'; ArgType='unknown'; Description='Model override for multi-turn mode' }
@@ -75,6 +78,7 @@ $script:ClaudeExtraFlags = @(
     [pscustomobject]@{ Scope='_root'; Name='--teleport'; TakesArg='optional'; ArgType='unknown'; Description='Resume a teleport session, optionally specify session ID' }
     [pscustomobject]@{ Scope='_root'; Name='--thinking'; TakesArg='required'; ArgType='choice:enabled,adaptive,disabled'; Description='Thinking mode: enabled (adaptive) or disabled' }
     [pscustomobject]@{ Scope='_root'; Name='--thinking-display'; TakesArg='required'; ArgType='unknown'; Description='Control how thinking content is displayed' }
+    [pscustomobject]@{ Scope='remote-control'; Name='--only-plugins'; TakesArg='required'; ArgType='unknown'; Description='Share only the named claude.ai plugins (comma-separated)' }
 )
 
 function global:_ClaudeVersion {
@@ -224,7 +228,7 @@ function global:_ClaudeBuildCache {
     # Cache keys are the command path joined by '_' (plugin_marketplace_flags).
     # That is unambiguous because claude's command names separate words with
     # '-' and never '_'.
-    $level = @([pscustomobject]@{ Key = '_root'; Path = '' })
+    $level = @([pscustomobject]@{ Key = '_root'; Path = ''; Parent = '' })
     $depth = 0
     $canParallel = _ClaudeCanProbeInParallel
     $concurrency = if ($null -ne $script:ClaudeProbeConcurrency) {
@@ -242,12 +246,25 @@ function global:_ClaudeBuildCache {
             if ((Get-Item $rawFile).Length -eq 0) { continue }
             $helpLines = @(Get-Content $rawFile)
             _ClaudeParseNode -BuildDir $buildDir -Key $node.Key -HelpLines $helpLines
+            # A page identical to the parent's *is* the parent's page: some
+            # commands print it for every child, and an older CLI prints the
+            # root page for a bundled name it lacks. Its flags are worth
+            # keeping, but its Commands: section lists the parent's children,
+            # and following it would repeat them at every level below.
+            if ($node.Parent) {
+                $parentLines = @(Get-Content (Join-Path $rawDir $node.Parent))
+                if (($helpLines -join "`n") -ceq ($parentLines -join "`n")) {
+                    Set-Content -Path (Join-Path $buildDir "$($node.Key)_subcommands") -Value @()
+                    Set-Content -Path (Join-Path $buildDir "$($node.Key)_subcommand_descriptions") -Value @()
+                    continue
+                }
+            }
             foreach ($name in @(_ClaudeParseSubcommands -HelpLines $helpLines)) {
                 if ([string]::IsNullOrWhiteSpace($name)) { continue }
                 if (-not (_ClaudeNodeIsProbeable -Name $name)) { continue }
                 $childKey = if ($node.Key -eq '_root') { $name } else { "$($node.Key)_$name" }
                 $childPath = if ($node.Path) { "$($node.Path) $name" } else { $name }
-                [void]$next.Add([pscustomobject]@{ Key = $childKey; Path = $childPath })
+                [void]$next.Add([pscustomobject]@{ Key = $childKey; Path = $childPath; Parent = $node.Key })
             }
 
             # Hidden subcommands are children of the root and of nothing else.
@@ -261,7 +278,7 @@ function global:_ClaudeBuildCache {
                     Add-Content -Path $rootSubFile -Value $extra.Name
                     Add-Content -Path (Join-Path $buildDir '_root_subcommand_descriptions') `
                         -Value "$($extra.Name)`t$($extra.Description)"
-                    [void]$next.Add([pscustomobject]@{ Key = $extra.Name; Path = $extra.Name })
+                    [void]$next.Add([pscustomobject]@{ Key = $extra.Name; Path = $extra.Name; Parent = $node.Key })
                 }
             }
         }
@@ -435,13 +452,16 @@ function global:_ClaudeCompletionsWithTooltips {
 }
 
 function global:_ClaudeParseFlagDescriptions {
+    # Two or more spaces separate the flag, with its optional <value> or [value]
+    # placeholder, from the description. The longest entry on a page has exactly
+    # two, so the pattern must not ask for any whitespace beyond that gap.
     param([string[]]$HelpLines)
     foreach ($line in $HelpLines) {
-        if ($line -match '^\s{2}(-[a-zA-Z]),?\s+(--[a-zA-Z][-a-zA-Z]*)\s+.*?\s{2,}(\S.+)') {
+        if ($line -match '^\s{2}(-[a-zA-Z]),?\s+(--[a-zA-Z][-a-zA-Z]*).*?\s{2,}(\S.*)') {
             $desc = $Matches[3].TrimEnd()
             "$($Matches[1])`t$desc"
             "$($Matches[2])`t$desc"
-        } elseif ($line -match '^\s{2}(--[a-zA-Z][-a-zA-Z]*).*?\s{2,}(\S.+)') {
+        } elseif ($line -match '^\s{2}(--[a-zA-Z][-a-zA-Z]*).*?\s{2,}(\S.*)') {
             "$($Matches[1])`t$($Matches[2].TrimEnd())"
         }
     }
@@ -465,12 +485,14 @@ $script:_ClaudeKnownModels = @(
     'claude-fable-5-2',
     'claude-fable-5-1',
     'claude-fable-5',
+    'claude-opus-5-6',
     'claude-opus-5-5',
     'claude-opus-5',
     'claude-opus-4-8',
     'claude-opus-4-7',
     'claude-opus-4-6',
     'claude-opus-4-5-20251101',
+    'claude-sonnet-5-6',
     'claude-sonnet-5-5',
     'claude-sonnet-5',
     'claude-sonnet-4-6',

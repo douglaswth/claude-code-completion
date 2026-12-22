@@ -95,6 +95,23 @@ rule *cost* - a proxy standing in for the property that actually mattered.
 Dropping the rule removes the heuristic, its guard test, and the term-column
 parser that existed to feed it.
 
+One rule stops the walk without skipping a probe: a node whose help page is
+**identical to its parent's** keeps the page's flags, but gets no subcommands
+and no deeper probes. The page is the parent's, so its `Commands:` section
+says nothing about the node. This happens in two ways:
+
+- `claude self-hosted-agent-proxy` prints one page for itself and for each of
+  its subcommands, so `run` appeared to contain `run`, `download`, `status`,
+  and `doctor` again.
+- A CLI that predates a bundled hidden subcommand answers `--help` for that
+  name with the root page, at any depth. Claude Code 2.1.300 does this for
+  `self-hosted-agent-proxy`, and following it would probe every root command
+  under every root command, down to the depth limit.
+
+The whole page is compared, not just the list of names. A real group that
+happens to list the same names as its parent still has a page of its own, so
+it is kept.
+
 ### Parallelism per shell
 
 | Shell                   | Mechanism                     |
