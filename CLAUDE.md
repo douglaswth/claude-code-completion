@@ -57,7 +57,7 @@ Shared test infrastructure lives in `tests/powershell/TestHelper.ps1`.
 
 ### Coverage Review
 
-After adding or changing tests in **either** shell, run coverage for **both** shells and walk through each uncovered area one at a time with the user. For each area, show the uncovered line(s) marked with `✗` in context of the surrounding source code, explain why it's uncovered, and categorize it:
+After adding or changing tests in **either** shell, run coverage for **both** shells and walk through each uncovered area one at a time with the user. Before the first area, say how many there are in total across both shells, and number each one as you present it ("Area 3 of 9"). If the total changes, say so and why. For each area, show the uncovered line(s) marked with `✗` in context of the surrounding source code, explain why it's uncovered, and categorize it:
 
 - **False negative** — coverage instrumentation artifact (e.g., `done < file` redirects, string contents passed to other programs, file-scope declarations)
 - **Worth testing** — real uncovered logic that should have a test; add to a todo list
