@@ -12,6 +12,10 @@ $script:ClaudeCacheVersion = 13
 # _ClaudeProbeConcurrency; set it to pin a value (the test suite does).
 $script:ClaudeProbeConcurrency = $null
 
+# How long a probe that has printed something may stay silent before it counts
+# as stuck and is stopped. See _ClaudeReadHelp.
+$script:ClaudeProbeQuietSeconds = 5
+
 # Safety valve on the command-tree walk. Nothing in the CLI approaches this;
 # it exists so a pathological help output can never spin the build forever.
 $script:ClaudeMaxDepth = 6
@@ -144,9 +148,10 @@ function global:_ClaudeProbeConcurrency {
     # logical processors (hyperthreads included) on Windows PowerShell 5.1 and
     # PowerShell 7+, on every platform, and honours container CPU limits.
     #
-    # Probes are CPU-bound Node cold starts with some process-spawn I/O, so
-    # mild oversubscription helps. A very wide machine is still capped, since
-    # each probe costs real memory.
+    # One per core. Probes are CPU-bound Node cold starts, so running more at
+    # once only adds memory, about 360 MB each: on a four-core router, eight
+    # took as long per probe as four and left 84 MB free instead of 1140 MB.
+    # A very wide machine is still capped for the same reason.
     # Mirrors _claude_probe_concurrency in claude.bash.
     # -1 rather than 0 marks "not supplied", so an explicit 0 clamps to one
     # core exactly as it does in claude.bash instead of silently re-detecting.
@@ -154,7 +159,7 @@ function global:_ClaudeProbeConcurrency {
     if ($Cores -lt 0) { $Cores = [Environment]::ProcessorCount }
     # Clamp the core count, not the result — mirrors _claude_probe_concurrency.
     if ($Cores -lt 1) { $Cores = 1 }
-    $concurrency = $Cores * 2
+    $concurrency = $Cores
     if ($concurrency -gt 16) { $concurrency = 16 }
     return $concurrency
 }
@@ -197,6 +202,68 @@ function global:_ClaudeParseNode {
     Set-Content -Path (Join-Path $BuildDir "${Key}_subcommand_descriptions") -Value @(_ClaudeParseSubcommandDescriptions -HelpLines $HelpLines)
 }
 
+function global:_ClaudeReadHelp {
+    # Run one help probe and return the lines of its page.
+    #
+    # Some versions print a help page and never exit (2.1.283 does it for
+    # `claude remote-control --help` in any git repository), and waiting for
+    # the process would block the TAB forever. A probe is stuck once it has
+    # printed something and then added nothing for -QuietSeconds; it is stopped
+    # and the page it printed is used. One that has printed nothing is only
+    # slow, which can mean over a minute on a small machine, so it is never
+    # stopped. Mirrors _claude_wait_for_probes in claude.bash.
+    #
+    # Stopping a probe takes a process of its own, so this needs the path of an
+    # executable. Without one (`claude` is a function or a .ps1) the probe runs
+    # as an ordinary command, with no such check.
+    #
+    # The parallel build runs this body in a runspace that has none of this
+    # script's functions or variables, so it must not use any.
+    param([string]$Exe, [string[]]$Words = @(), [int]$QuietSeconds = 5)
+    if (-not $Exe) {
+        return $null | claude @Words --help 2>$null
+    }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $Exe
+    # Command names never need quoting, and ArgumentList is missing on 5.1.
+    $info.Arguments = (@($Words) + '--help') -join ' '
+    $info.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($info)
+    try {
+        $process.StandardInput.Close()
+        # Drained so that a full pipe cannot block the probe.
+        $null = $process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        $page = New-Object System.IO.MemoryStream
+        $buffer = New-Object byte[] 65536
+        $quiet = $QuietSeconds * 1000
+        while ($true) {
+            $read = $process.StandardOutput.BaseStream.ReadAsync($buffer, 0, $buffer.Length)
+            $limit = if ($page.Length -gt 0) { $quiet } else { -1 }
+            $stuck = -not $read.Wait($limit)
+            if ($stuck -or $read.Result -eq 0) { break }
+            $page.Write($buffer, 0, $read.Result)
+        }
+        if ($stuck -or -not $process.WaitForExit($quiet)) {
+            # The whole tree, because on Windows `claude` may be a .cmd whose
+            # child is the process that is stuck.
+            if ($PSVersionTable.PSVersion.Major -ge 7) {
+                $process.Kill($true)
+            } else {
+                & taskkill.exe /T /F /PID $process.Id 2>$null | Out-Null
+            }
+        }
+        $text = [System.Text.Encoding]::UTF8.GetString($page.ToArray()).TrimEnd("`r", "`n")
+        if ($text) { $text -split "`r?`n" }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function global:_ClaudeBuildCache {
     $cacheDir = _ClaudeCacheDir
     # Build into a private staging dir, then publish atomically with a
@@ -211,7 +278,10 @@ function global:_ClaudeBuildCache {
     $rawDir = Join-Path $buildDir '.raw'
     New-Item -ItemType Directory -Path $rawDir -Force | Out-Null
 
-    $rootHelp = $null | claude --help 2>$null
+    $claude = Get-Command claude -ErrorAction SilentlyContinue
+    $exe = if ($null -ne $claude -and $claude.CommandType -eq 'Application') { $claude.Source } else { '' }
+    $quietSeconds = $script:ClaudeProbeQuietSeconds
+    $rootHelp = _ClaudeReadHelp -Exe $exe -QuietSeconds $quietSeconds
     Set-Content -Path (Join-Path $rawDir '_root') -Value $rootHelp
     Set-Content -Path (Join-Path $buildDir '_root_help') -Value $rootHelp
 
@@ -285,15 +355,17 @@ function global:_ClaudeBuildCache {
 
         if ($next.Count -gt 0) {
             if ($canParallel) {
+                $readHelp = ${function:_ClaudeReadHelp}.ToString()
                 $next | ForEach-Object -ThrottleLimit $concurrency -Parallel {
                     $words = @($_.Path -split ' ' | Where-Object { $_ })
-                    $out = $null | & claude @words --help 2>$null
+                    $probe = [scriptblock]::Create($using:readHelp)
+                    $out = & $probe -Exe $using:exe -Words $words -QuietSeconds $using:quietSeconds
                     Set-Content -Path (Join-Path $using:rawDir $_.Key) -Value $out
                 }
             } else {
                 foreach ($node in $next) {
                     $words = @($node.Path -split ' ' | Where-Object { $_ })
-                    $out = $null | claude @words --help 2>$null
+                    $out = _ClaudeReadHelp -Exe $exe -Words $words -QuietSeconds $quietSeconds
                     Set-Content -Path (Join-Path $rawDir $node.Key) -Value $out
                 }
             }

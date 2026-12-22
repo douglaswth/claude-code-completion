@@ -160,6 +160,44 @@ also carries a UTF-8 BOM, which a file with a `#!` shebang cannot. Neither this
 nor the PowerShell 7 syntax rule is visible to a PowerShell 7 parse check; only
 the 5.1 CI job catches them.
 
+### How many probes run at once
+
+One per core, up to 16. It was two per core until the build was measured on
+four-core FreeBSD routers (AMD GX-412TC, 4 GB of memory, Claude Code 2.1.337),
+where one probe takes about 40 seconds of CPU time and 360 MB:
+
+| Probes at once | Time per probe | Lowest free memory |
+| -------------- | -------------- | ------------------ |
+| 1              | 35s            | 2095 MB            |
+| 2              | 18.5s          | 1785 MB            |
+| 4              | 11.3s          | 1140 MB            |
+| 8              | 11.5s          | 84 MB              |
+
+A full build on a two-core machine took the same time with two probes at once
+as with four. Available memory is deliberately not checked: every system
+reports it differently, and on a busy server the two obvious figures (free, or
+free plus reclaimable) allowed two probes and eleven.
+
+### Probes that never exit
+
+Claude Code 2.1.283 and 2.1.300 print the page for `claude remote-control
+--help` and then never exit when run in a git repository; both were still
+running after 30 minutes. A build that waits for every probe never finishes.
+
+A probe is stopped once it has **printed something and then added nothing for
+5 seconds**, and the page it printed is used. There is no limit on a probe that
+has printed nothing. A limit on total time cannot work: normal probes took up
+to 92 seconds on the routers above, printing nothing until the end, then
+exited within half a second of printing. So a probe that hangs without
+printing anything still blocks the build. None has been seen.
+
+- **bash** starts a background watcher per batch that checks each output file
+  once a second. The build itself waits on the probes, so the checks add no
+  delay.
+- **PowerShell** starts `claude` as a process it controls and reads its output
+  with a timeout. That needs an executable: when `claude` is a function or a
+  `.ps1`, the probe runs as an ordinary command and is never stopped.
+
 ### Resolution
 
 The resolver walks the words left to right, extending the current path while
@@ -193,6 +231,8 @@ claude plugin eval <TAB>                -> init
 ```
 
 ### Build cost, measured
+
+These figures are from the original design, which ran two probes per core.
 
 Design-time estimate was that parallelism would drop the cold build from ~5s
 to ~1-2s. The first measurement, on a two-core machine, said the opposite -
@@ -250,8 +290,7 @@ core count of `0`. Unclamped that is not merely a bad number: the build loop's
 The guard therefore clamps the **core count** to at least 1 rather than
 clamping the resulting concurrency. One check covers every probe, including
 any added later, and covers a non-numeric value too (bash evaluates it as 0).
-Clamping cores also makes a separate lower bound on concurrency redundant,
-since `1 * 2` already satisfies it.
+Clamping cores also makes a separate lower bound on concurrency redundant.
 
 ### A caveat on these timings
 

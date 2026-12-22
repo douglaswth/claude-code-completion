@@ -395,13 +395,13 @@ function test_unknown_bundled_subcommand_does_not_repeat_the_root() {
 
 # --- Probe concurrency --------------------------------------------------
 
-function test_probe_concurrency_is_twice_the_core_count() {
-    assert_equals "8" "$(_claude_probe_concurrency 4)"
+function test_probe_concurrency_is_the_core_count() {
+    assert_equals "4" "$(_claude_probe_concurrency 4)"
 }
 
-function test_probe_concurrency_floor_is_two() {
+function test_probe_concurrency_floor_is_one() {
     # A single-core container must not launch eight Node processes.
-    assert_equals "2" "$(_claude_probe_concurrency 1)"
+    assert_equals "1" "$(_claude_probe_concurrency 1)"
 }
 
 function test_probe_concurrency_cap_is_sixteen() {
@@ -413,7 +413,7 @@ function test_probe_concurrency_clamps_a_zero_core_count() {
     # NUMBER_OF_PROCESSORS is an ordinary environment variable that detection
     # only checks for digits, so 0 can reach here — and an unclamped 0 makes
     # the build loop's `launched % 0` raise a division-by-zero per probe.
-    assert_equals "2" "$(_claude_probe_concurrency 0)"
+    assert_equals "1" "$(_claude_probe_concurrency 0)"
 }
 
 function test_cpu_count_reports_a_positive_integer() {

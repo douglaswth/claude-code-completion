@@ -321,13 +321,13 @@ Describe 'Help pages repeated from the parent' {
 }
 
 Describe 'Probe concurrency' {
-    It 'is twice the core count' {
-        _ClaudeProbeConcurrency -Cores 4 | Should -Be 8
+    It 'is the core count' {
+        _ClaudeProbeConcurrency -Cores 4 | Should -Be 4
     }
 
-    It 'floors at two' {
+    It 'floors at one' {
         # A single-core container must not launch eight Node processes.
-        _ClaudeProbeConcurrency -Cores 1 | Should -Be 2
+        _ClaudeProbeConcurrency -Cores 1 | Should -Be 1
     }
 
     It 'caps at sixteen' {
@@ -336,14 +336,14 @@ Describe 'Probe concurrency' {
     }
 
     It 'detects a positive core count' {
-        _ClaudeProbeConcurrency | Should -BeGreaterOrEqual 2
+        _ClaudeProbeConcurrency | Should -BeGreaterOrEqual 1
     }
 
     It 'clamps a zero core count' {
         # NUMBER_OF_PROCESSORS is an ordinary environment variable that
         # detection only checks for digits, so 0 can reach here — and an
         # unclamped 0 divides by zero in the bash build loop's throttle.
-        _ClaudeProbeConcurrency -Cores 0 | Should -Be 2
+        _ClaudeProbeConcurrency -Cores 0 | Should -Be 1
     }
 }
 

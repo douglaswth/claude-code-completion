@@ -24,6 +24,10 @@ _CLAUDE_CACHE_VERSION=13
 # _claude_probe_concurrency; set it to pin a value (the test suite does).
 _CLAUDE_PROBE_CONCURRENCY="${_CLAUDE_PROBE_CONCURRENCY:-}"
 
+# How long a probe that has printed something may stay silent before it counts
+# as stuck and is stopped. See _claude_wait_for_probes.
+_CLAUDE_PROBE_QUIET_SECONDS=5
+
 # Safety valve on the command-tree walk. Nothing in the CLI approaches this;
 # it exists so a pathological help output can never spin the build forever.
 _CLAUDE_MAX_DEPTH=6
@@ -151,10 +155,10 @@ _claude_probe_concurrency() {
     # How many probes to run at once, from the core count.
     # Usage: _claude_probe_concurrency [cores]   (cores detected when omitted)
     #
-    # Probes are CPU-bound Node cold starts with some process-spawn I/O, so
-    # mild oversubscription helps: on two cores, 4 and 8 measured the same and
-    # both beat 1, while 16 was slower. A very wide machine is still capped,
-    # since each probe costs real memory.
+    # One per core. Probes are CPU-bound Node cold starts, so running more at
+    # once only adds memory, about 360 MB each: on a four-core router, eight
+    # took as long per probe as four and left 84 MB free instead of 1140 MB.
+    # A very wide machine is still capped for the same reason.
     local cores="${1:-$(_claude_cpu_count)}"
     # Clamp the core count, not the result: NUMBER_OF_PROCESSORS is an ordinary
     # environment variable that the detection above only checks for digits, so
@@ -164,7 +168,7 @@ _claude_probe_concurrency() {
     if (( cores < 1 )); then
         cores=1
     fi
-    local concurrency=$(( cores * 2 ))
+    local concurrency=$cores
     if (( concurrency > 16 )); then
         concurrency=16
     fi
@@ -385,6 +389,63 @@ _claude_parse_node() {
     _claude_parse_subcommand_descriptions  < "$raw" > "$build_dir/${key}_subcommand_descriptions"
 }
 
+_claude_wait_for_probes() {
+    # Wait for background probes, stopping any that is stuck.
+    # Usage: _claude_wait_for_probes <pid> <output file> [<pid> <output file>...]
+    #
+    # Some versions print a help page and never exit (2.1.283 does it for
+    # `claude remote-control --help` in any git repository), and a plain `wait`
+    # would block the TAB forever. A probe is stuck once it has printed
+    # something and then added nothing for _CLAUDE_PROBE_QUIET_SECONDS; the
+    # page it printed is used. One that has printed nothing is only slow, which
+    # can mean over a minute on a small machine, so it is never stopped.
+    #
+    # The checks run in a background watcher so that this function returns as
+    # soon as the probes exit, instead of at the next check. Call it from a
+    # subshell with job control off and stderr discarded, or bash reports the
+    # processes it stops.
+    (( $# )) || return 0
+    local -a pids=() files=() sizes=() quiet=()
+    while (( $# )); do
+        pids+=("$1") files+=("$2") sizes+=(0) quiet+=(0)
+        shift 2
+    done
+    (
+        alive=1
+        while (( alive )); do
+            sleep 1
+            alive=0
+            for i in "${!pids[@]}"; do
+                kill -0 "${pids[i]}" 2>/dev/null || continue
+                alive=1
+                # Ctrl+C leaves this watcher running, and the next build clears
+                # the staging directory: nothing will read that page now.
+                if [[ ! -e "${files[i]}" ]]; then
+                    kill -KILL "${pids[i]}" || true
+                    continue
+                fi
+                size=$(( $(wc -c < "${files[i]}") ))
+                if (( size == 0 || size != sizes[i] )); then
+                    sizes[i]=$size quiet[i]=0
+                    continue
+                fi
+                quiet[i]=$(( quiet[i] + 1 ))
+                if (( quiet[i] > _CLAUDE_PROBE_QUIET_SECONDS )); then
+                    kill -KILL "${pids[i]}" || true
+                elif (( quiet[i] == _CLAUDE_PROBE_QUIET_SECONDS )); then
+                    kill "${pids[i]}" || true
+                fi
+            done
+        done
+    ) >/dev/null 2>&1 </dev/null &
+    local watcher=$!
+    # `|| true` throughout: a stopped process is not a failure, and the caller
+    # may have `set -e` on.
+    wait "${pids[@]}" || true
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" || true
+}
+
 _claude_build_cache() {
     local cache_dir build_dir raw_dir
     cache_dir="$(_claude_cache_dir)"
@@ -400,7 +461,13 @@ _claude_build_cache() {
     raw_dir="$build_dir/.raw"
     mkdir -p "$raw_dir"
 
-    claude --help > "$raw_dir/_root" 2>/dev/null </dev/null
+    # In a subshell with job control off for the reasons given at the fan-out
+    # below; its stderr is discarded so a stopped probe is not reported.
+    (
+        set +m
+        claude --help > "$raw_dir/_root" 2>/dev/null </dev/null &
+        _claude_wait_for_probes "$!" "$raw_dir/_root"
+    ) 2>/dev/null
     cp "$raw_dir/_root" "$build_dir/_root_help"
 
     # Walk the command tree one depth at a time, so the nesting we support is
@@ -495,22 +562,25 @@ _claude_build_cache() {
         (
             set +m
             local -a path_words
+            local -a running=()
             local launched=0
             for (( i=0; i < ${#next_keys[@]}; i++ )); do
                 path_words=()
                 read -ra path_words <<< "${next_paths[i]}"
                 claude "${path_words[@]}" --help \
                     > "$raw_dir/${next_keys[i]}" 2>/dev/null </dev/null &
+                running+=("$!" "$raw_dir/${next_keys[i]}")
                 # Each probe is a Node cold start, so cap the fan-out rather
                 # than launching a whole level at once. Plain `wait` works on
                 # every bash we support; `wait -n` would require 4.3+.
                 launched=$(( launched + 1 ))
                 if (( launched % concurrency == 0 )); then
-                    wait
+                    _claude_wait_for_probes "${running[@]}"
+                    running=()
                 fi
             done
-            wait
-        )
+            _claude_wait_for_probes "${running[@]}"
+        ) 2>/dev/null
         depth=$(( depth + 1 ))
     done
 
