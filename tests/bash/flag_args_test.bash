@@ -63,6 +63,7 @@ function test_permission_mode_completes_choices() {
     result="$(simulate_completion "claude --permission-mode ")"
     assert_contains "auto" "$result"
     assert_contains "default" "$result"
+    assert_contains "manual" "$result"
     assert_contains "plan" "$result"
 }
 
@@ -80,6 +81,7 @@ function test_effort_completes_levels() {
     assert_contains "low" "$result"
     assert_contains "medium" "$result"
     assert_contains "high" "$result"
+    assert_contains "xhigh" "$result"
     assert_contains "max" "$result"
 }
 
@@ -142,9 +144,11 @@ opusplan[1m]
 claude-fable-5-2
 claude-fable-5-1
 claude-fable-5
+claude-opus-5-6
 claude-opus-5-5
 claude-opus-5
 claude-opus-4-8
+claude-sonnet-5-6
 claude-sonnet-5-5
 claude-sonnet-5
 claude-haiku-5-5
@@ -161,6 +165,7 @@ function test_model_family_versions_are_newest_first() {
 opus[1m]
 opusplan
 opusplan[1m]
+claude-opus-5-6
 claude-opus-5-5
 claude-opus-5
 claude-opus-4-8

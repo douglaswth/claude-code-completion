@@ -14,7 +14,7 @@ function set_up_before_script() {
     write_mock_claude "$MOCK_BIN" "$(cat <<'BODY'
 case "$*" in
     "--version") echo "1.0.0 (Claude Code)" ;;
-    "--help")
+    "--help" | "gone-runner --help" | "gone-runner plugin --help")
         cat << 'HELP'
 Usage: claude [options] [command] [prompt]
 
@@ -26,6 +26,7 @@ Commands:
   deep                           Four-level nesting probe
   mcp                            Configure MCP servers
   plugin                         Manage plugins
+  twin                           Prints one page for several commands
 HELP
         ;;
     "plugin --help")
@@ -167,6 +168,30 @@ Options:
   --bottom-flag         A flag only the deepest node has
 HELP
         ;;
+    "twin --help" | "twin run --help" | "twin run own --help")
+        cat << 'HELP'
+Usage: claude twin <command> [options]
+
+Commands:
+  run               Prints this page again
+  own               Has a page of its own
+
+Options:
+  --twin-key <path> Key shared by every subcommand
+HELP
+        ;;
+    "twin own --help")
+        cat << 'HELP'
+Usage: claude twin own [options] [command]
+
+Commands:
+  run               Prints this page again
+  own               Has a page of its own
+
+Options:
+  --own-flag        A flag only this page lists
+HELP
+        ;;
 esac
 BODY
 )"
@@ -176,7 +201,10 @@ BODY
 
     # Declared before the first completion, because the cache is built once
     # and a later assignment would not be seen by it.
-    _CLAUDE_EXTRA_SUBCOMMANDS=($'hidden-runner\tRun a hidden runner')
+    _CLAUDE_EXTRA_SUBCOMMANDS=(
+        $'hidden-runner\tRun a hidden runner'
+        $'gone-runner\tA bundled name this CLI does not know'
+    )
 }
 
 function tear_down_after_script() {
@@ -323,15 +351,57 @@ function test_raw_help_staging_is_not_published_into_the_cache() {
     assert_directory_not_exists "$cache_dir/.raw"
 }
 
-# --- Probe concurrency --------------------------------------------------
+# --- Help pages repeated from the parent --------------------------------
 
-function test_probe_concurrency_is_twice_the_core_count() {
-    assert_equals "8" "$(_claude_probe_concurrency 4)"
+# Some commands print their parent's page for `--help`. That page describes
+# the parent, so its Commands: section must not be read as the child's own.
+
+function test_page_repeated_from_parent_offers_no_subcommands() {
+    local result
+    result="$(simulate_completion "claude twin run ")"
+    assert_empty "$result"
 }
 
-function test_probe_concurrency_floor_is_two() {
+function test_page_repeated_from_parent_keeps_its_flags() {
+    local result
+    result="$(simulate_completion "claude twin run -")"
+    assert_contains "--twin-key" "$result"
+}
+
+function test_same_subcommands_on_a_different_page_are_kept() {
+    # Only the whole page counts: a group that happens to list the same
+    # names as its parent still has a page of its own.
+    local result
+    result="$(simulate_completion "claude twin own ")"
+    assert_contains "run" "$result"
+    assert_contains "own" "$result"
+}
+
+function test_walk_stops_at_a_repeated_page() {
+    local cache_dir
+    cache_dir="$(_claude_cache_dir)"
+    simulate_completion "claude twin " > /dev/null
+    assert_file_exists "$cache_dir/twin_run_flags"
+    assert_file_not_exists "$cache_dir/twin_run_own_flags"
+}
+
+function test_unknown_bundled_subcommand_does_not_repeat_the_root() {
+    # An older CLI answers `--help` for a name it lacks with the root page.
+    local cache_dir
+    cache_dir="$(_claude_cache_dir)"
+    assert_empty "$(simulate_completion "claude gone-runner ")"
+    assert_file_not_exists "$cache_dir/gone-runner_plugin_flags"
+}
+
+# --- Probe concurrency --------------------------------------------------
+
+function test_probe_concurrency_is_the_core_count() {
+    assert_equals "4" "$(_claude_probe_concurrency 4)"
+}
+
+function test_probe_concurrency_floor_is_one() {
     # A single-core container must not launch eight Node processes.
-    assert_equals "2" "$(_claude_probe_concurrency 1)"
+    assert_equals "1" "$(_claude_probe_concurrency 1)"
 }
 
 function test_probe_concurrency_cap_is_sixteen() {
@@ -343,7 +413,7 @@ function test_probe_concurrency_clamps_a_zero_core_count() {
     # NUMBER_OF_PROCESSORS is an ordinary environment variable that detection
     # only checks for digits, so 0 can reach here — and an unclamped 0 makes
     # the build loop's `launched % 0` raise a division-by-zero per probe.
-    assert_equals "2" "$(_claude_probe_concurrency 0)"
+    assert_equals "1" "$(_claude_probe_concurrency 0)"
 }
 
 function test_cpu_count_reports_a_positive_integer() {

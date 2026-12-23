@@ -16,7 +16,7 @@ fi
 # Cache schema version. Bump on any change to bundled-flag data, sidecar
 # file format, or cache layout. Bumps invalidate existing caches for the
 # same CLI version.
-_CLAUDE_CACHE_VERSION=12
+_CLAUDE_CACHE_VERSION=13
 
 # Maximum concurrent `claude ... --help` probes during a cache build. Each is
 # a Node cold start, so the per-level fan-out is batched rather than unbounded.
@@ -24,11 +24,15 @@ _CLAUDE_CACHE_VERSION=12
 # _claude_probe_concurrency; set it to pin a value (the test suite does).
 _CLAUDE_PROBE_CONCURRENCY="${_CLAUDE_PROBE_CONCURRENCY:-}"
 
+# How long a probe that has printed something may stay silent before it counts
+# as stuck and is stopped. See _claude_wait_for_probes.
+_CLAUDE_PROBE_QUIET_SECONDS=5
+
 # Safety valve on the command-tree walk. Nothing in the CLI approaches this;
 # it exists so a pathological help output can never spin the build forever.
 _CLAUDE_MAX_DEPTH=6
 
-# Bundled flags last extended through CHANGELOG version: 2.1.321
+# Bundled flags last extended through CHANGELOG version: 2.1.354
 # (The skill at .claude/skills/refresh-bundled-flags/ updates this marker.)
 #
 # Format: scope<TAB>name<TAB>takes_arg<TAB>arg_type<TAB>description
@@ -47,6 +51,7 @@ _CLAUDE_EXTRA_FLAGS=(
     $'_root\t--bg\tnone\tnone\tRun the session in the background'
     $'_root\t--capacity\trequired\tunknown\tMax concurrent sessions for --remote-control'
     $'_root\t--channels\trequired\tunknown\tApproved channel servers for this session'
+    $'_root\t--correlation-id\trequired\tunknown\tID passed to the self-hosted runner spawn-runner hook (with --environment)'
     $'_root\t--cowork\tnone\tnone\tEnable co-worker mode (user-scope only)'
     $'_root\t--create-session-in-dir\tnone\tnone\tPre-create a session in the current directory (--remote-control)'
     $'_root\t--dangerously-load-development-channels\tnone\tnone\tAllow loading MCP channel servers not on the approved allowlist'
@@ -55,6 +60,7 @@ _CLAUDE_EXTRA_FLAGS=(
     $'_root\t--handle-uri\trequired\tunknown\tHandle a URI (used by OS protocol handler registration)'
     $'_root\t--max-thinking-tokens\trequired\tunknown\tMaximum thinking tokens budget'
     $'_root\t--max-turns\trequired\tunknown\tMaximum agentic turns in non-interactive mode (only with --print)'
+    $'_root\t--metadata\trequired\tunknown\tLabel the session for the spawn-runner hook, as key=value (with --environment)'
     $'_root\t--multi-turn\tnone\tnone\tEnable multi-turn conversation mode'
     $'_root\t--multi-turn-context\trequired\tunknown\tContext for multi-turn mode'
     $'_root\t--multi-turn-model\trequired\tunknown\tModel override for multi-turn mode'
@@ -71,6 +77,7 @@ _CLAUDE_EXTRA_FLAGS=(
     $'_root\t--teleport\toptional\tunknown\tResume a teleport session, optionally specify session ID'
     $'_root\t--thinking\trequired\tchoice:enabled,adaptive,disabled\tThinking mode: enabled (adaptive) or disabled'
     $'_root\t--thinking-display\trequired\tunknown\tControl how thinking content is displayed'
+    $'remote-control\t--only-plugins\trequired\tunknown\tShare only the named claude.ai plugins (comma-separated)'
 )
 
 # Subcommands the CLI implements but omits from the "Commands:" section of
@@ -88,6 +95,7 @@ _CLAUDE_EXTRA_FLAGS=(
 _CLAUDE_EXTRA_SUBCOMMANDS=(
     $'daemon\tManage the background session daemon'
     $'remote-control\tControl local sessions from claude.ai/code or the Claude mobile app'
+    $'self-hosted-agent-proxy\tRun the self-hosted agent proxy (Linux only)'
     $'self-hosted-runner\tRun a self-hosted Claude Code runner'
 )
 
@@ -147,10 +155,10 @@ _claude_probe_concurrency() {
     # How many probes to run at once, from the core count.
     # Usage: _claude_probe_concurrency [cores]   (cores detected when omitted)
     #
-    # Probes are CPU-bound Node cold starts with some process-spawn I/O, so
-    # mild oversubscription helps: on two cores, 4 and 8 measured the same and
-    # both beat 1, while 16 was slower. A very wide machine is still capped,
-    # since each probe costs real memory.
+    # One per core. Probes are CPU-bound Node cold starts, so running more at
+    # once only adds memory, about 360 MB each: on a four-core router, eight
+    # took as long per probe as four and left 84 MB free instead of 1140 MB.
+    # A very wide machine is still capped for the same reason.
     local cores="${1:-$(_claude_cpu_count)}"
     # Clamp the core count, not the result: NUMBER_OF_PROCESSORS is an ordinary
     # environment variable that the detection above only checks for digits, so
@@ -160,7 +168,7 @@ _claude_probe_concurrency() {
     if (( cores < 1 )); then
         cores=1
     fi
-    local concurrency=$(( cores * 2 ))
+    local concurrency=$cores
     if (( concurrency > 16 )); then
         concurrency=16
     fi
@@ -225,13 +233,16 @@ _claude_parse_flags() {
     # as an entry, it listed the flag twice or invented one the command lacks
     # (`claude plugin --values-stdin`). The other flag parsers use the same
     # anchor.
+    #
+    # Flags are printed with printf because `echo -n` takes the flag as its own
+    # option and prints nothing, which lost -n (short for --name).
     local line
     while IFS= read -r line; do
         if [[ "$line" =~ ^[[:space:]]{2}(-[a-zA-Z]),?[[:space:]]+(--[a-zA-Z][-a-zA-Z]*) ]]; then
-            echo "${BASH_REMATCH[1]}"
-            echo "${BASH_REMATCH[2]}"
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            printf '%s\n' "${BASH_REMATCH[2]}"
         elif [[ "$line" =~ ^[[:space:]]{2}(--[a-zA-Z][-a-zA-Z]*) ]]; then
-            echo "${BASH_REMATCH[1]}"
+            printf '%s\n' "${BASH_REMATCH[1]}"
         fi
     done
 }
@@ -244,10 +255,10 @@ _claude_parse_flags_with_args() {
     local line
     while IFS= read -r line; do
         if [[ "$line" =~ ^[[:space:]]{2}(-[a-zA-Z]),?[[:space:]]+(--[a-zA-Z][-a-zA-Z]*)[[:space:]][\<\[] ]]; then
-            echo "${BASH_REMATCH[1]}"
-            echo "${BASH_REMATCH[2]}"
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            printf '%s\n' "${BASH_REMATCH[2]}"
         elif [[ "$line" =~ ^[[:space:]]{2}(--[a-zA-Z][-a-zA-Z]*)[[:space:]][\<\[] ]]; then
-            echo "${BASH_REMATCH[1]}"
+            printf '%s\n' "${BASH_REMATCH[1]}"
         fi
     done
 }
@@ -259,10 +270,10 @@ _claude_parse_flags_with_optional_args() {
     local line
     while IFS= read -r line; do
         if [[ "$line" =~ ^[[:space:]]{2}(-[a-zA-Z]),?[[:space:]]+(--[a-zA-Z][-a-zA-Z]*)[[:space:]][[] ]]; then
-            echo "${BASH_REMATCH[1]}"
-            echo "${BASH_REMATCH[2]}"
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            printf '%s\n' "${BASH_REMATCH[2]}"
         elif [[ "$line" =~ ^[[:space:]]{2}(--[a-zA-Z][-a-zA-Z]*)[[:space:]][[] ]]; then
-            echo "${BASH_REMATCH[1]}"
+            printf '%s\n' "${BASH_REMATCH[1]}"
         fi
     done
 }
@@ -378,6 +389,63 @@ _claude_parse_node() {
     _claude_parse_subcommand_descriptions  < "$raw" > "$build_dir/${key}_subcommand_descriptions"
 }
 
+_claude_wait_for_probes() {
+    # Wait for background probes, stopping any that is stuck.
+    # Usage: _claude_wait_for_probes <pid> <output file> [<pid> <output file>...]
+    #
+    # Some versions print a help page and never exit (2.1.283 does it for
+    # `claude remote-control --help` in any git repository), and a plain `wait`
+    # would block the TAB forever. A probe is stuck once it has printed
+    # something and then added nothing for _CLAUDE_PROBE_QUIET_SECONDS; the
+    # page it printed is used. One that has printed nothing is only slow, which
+    # can mean over a minute on a small machine, so it is never stopped.
+    #
+    # The checks run in a background watcher so that this function returns as
+    # soon as the probes exit, instead of at the next check. Call it from a
+    # subshell with job control off and stderr discarded, or bash reports the
+    # processes it stops.
+    (( $# )) || return 0
+    local -a pids=() files=() sizes=() quiet=()
+    while (( $# )); do
+        pids+=("$1") files+=("$2") sizes+=(0) quiet+=(0)
+        shift 2
+    done
+    (
+        alive=1
+        while (( alive )); do
+            sleep 1
+            alive=0
+            for i in "${!pids[@]}"; do
+                kill -0 "${pids[i]}" 2>/dev/null || continue
+                alive=1
+                # Ctrl+C leaves this watcher running, and the next build clears
+                # the staging directory: nothing will read that page now.
+                if [[ ! -e "${files[i]}" ]]; then
+                    kill -KILL "${pids[i]}" || true
+                    continue
+                fi
+                size=$(( $(wc -c < "${files[i]}") ))
+                if (( size == 0 || size != sizes[i] )); then
+                    sizes[i]=$size quiet[i]=0
+                    continue
+                fi
+                quiet[i]=$(( quiet[i] + 1 ))
+                if (( quiet[i] > _CLAUDE_PROBE_QUIET_SECONDS )); then
+                    kill -KILL "${pids[i]}" || true
+                elif (( quiet[i] == _CLAUDE_PROBE_QUIET_SECONDS )); then
+                    kill "${pids[i]}" || true
+                fi
+            done
+        done
+    ) >/dev/null 2>&1 </dev/null &
+    local watcher=$!
+    # `|| true` throughout: a stopped process is not a failure, and the caller
+    # may have `set -e` on.
+    wait "${pids[@]}" || true
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" || true
+}
+
 _claude_build_cache() {
     local cache_dir build_dir raw_dir
     cache_dir="$(_claude_cache_dir)"
@@ -393,7 +461,13 @@ _claude_build_cache() {
     raw_dir="$build_dir/.raw"
     mkdir -p "$raw_dir"
 
-    claude --help > "$raw_dir/_root" 2>/dev/null </dev/null
+    # In a subshell with job control off for the reasons given at the fan-out
+    # below; its stderr is discarded so a stopped probe is not reported.
+    (
+        set +m
+        claude --help > "$raw_dir/_root" 2>/dev/null </dev/null &
+        _claude_wait_for_probes "$!" "$raw_dir/_root"
+    ) 2>/dev/null
     cp "$raw_dir/_root" "$build_dir/_root_help"
 
     # Walk the command tree one depth at a time, so the nesting we support is
@@ -409,19 +483,29 @@ _claude_build_cache() {
     # Cache keys are the command path joined by '_' (plugin_marketplace_flags).
     # That is unambiguous because claude's command names separate words with
     # '-' and never '_'.
-    local -a level=( $'_root\t' )
+    local -a level=( $'_root\t\t' )
     local depth=0
     local concurrency="${_CLAUDE_PROBE_CONCURRENCY:-$(_claude_probe_concurrency)}"
     while (( ${#level[@]} > 0 && depth < _CLAUDE_MAX_DEPTH )); do
-        local -a next_keys=() next_paths=()
-        local entry key path name term child_key
+        local -a next_keys=() next_paths=() next_parents=()
+        local entry key path parent name term child_key
         for entry in "${level[@]}"; do
-            IFS=$'\t' read -r key path <<< "$entry"
+            IFS=$'\t' read -r key path parent <<< "$entry"
             local raw="$raw_dir/$key"
             # An empty file means the probe failed; leaving the node unparsed
             # keeps stray empty cache files from looking like real answers.
             [[ -s "$raw" ]] || continue
             _claude_parse_node "$build_dir" "$key" "$raw"
+            # A page identical to the parent's *is* the parent's page: some
+            # commands print it for every child, and an older CLI prints the
+            # root page for a bundled name it lacks. Its flags are worth
+            # keeping, but its Commands: section lists the parent's children,
+            # and following it would repeat them at every level below.
+            if [[ -n "$parent" && "$(<"$raw")" == "$(<"$raw_dir/$parent")" ]]; then
+                : > "$build_dir/${key}_subcommands"
+                : > "$build_dir/${key}_subcommand_descriptions"
+                continue
+            fi
             while IFS= read -r name; do
                 [[ -z "$name" ]] && continue
                 _claude_node_is_probeable "$name" || continue
@@ -432,6 +516,7 @@ _claude_build_cache() {
                 fi
                 next_keys+=("$child_key")
                 next_paths+=("${path:+$path }$name")
+                next_parents+=("$key")
             done < <(_claude_parse_subcommands < "$raw")
 
             # Hidden subcommands are children of the root and of nothing else.
@@ -447,6 +532,7 @@ _claude_build_cache() {
                         >> "$build_dir/_root_subcommand_descriptions"
                     next_keys+=("$sub_name")
                     next_paths+=("$sub_name")
+                    next_parents+=("$key")
                 done
             fi
         done
@@ -454,7 +540,7 @@ _claude_build_cache() {
         level=()
         local i
         for (( i=0; i < ${#next_keys[@]}; i++ )); do
-            level+=( "${next_keys[i]}"$'\t'"${next_paths[i]}" )
+            level+=( "${next_keys[i]}"$'\t'"${next_paths[i]}"$'\t'"${next_parents[i]}" )
         done
 
         # Fetch the level in a subshell, with job control off and the
@@ -476,22 +562,25 @@ _claude_build_cache() {
         (
             set +m
             local -a path_words
+            local -a running=()
             local launched=0
             for (( i=0; i < ${#next_keys[@]}; i++ )); do
                 path_words=()
                 read -ra path_words <<< "${next_paths[i]}"
                 claude "${path_words[@]}" --help \
                     > "$raw_dir/${next_keys[i]}" 2>/dev/null </dev/null &
+                running+=("$!" "$raw_dir/${next_keys[i]}")
                 # Each probe is a Node cold start, so cap the fan-out rather
                 # than launching a whole level at once. Plain `wait` works on
                 # every bash we support; `wait -n` would require 4.3+.
                 launched=$(( launched + 1 ))
                 if (( launched % concurrency == 0 )); then
-                    wait
+                    _claude_wait_for_probes "${running[@]}"
+                    running=()
                 fi
             done
-            wait
-        )
+            _claude_wait_for_probes "${running[@]}"
+        ) 2>/dev/null
         depth=$(( depth + 1 ))
     done
 
@@ -505,12 +594,12 @@ _claude_build_cache() {
         if grep -qFx -- "$name" "$flags_file"; then
             continue  # --help wins on overlap
         fi
-        echo "$name" >> "$flags_file"
+        printf '%s\n' "$name" >> "$flags_file"
         if [[ "$takes_arg" != "none" ]]; then
-            echo "$name" >> "$build_dir/${scope}_flags_with_args"
+            printf '%s\n' "$name" >> "$build_dir/${scope}_flags_with_args"
         fi
         if [[ "$takes_arg" == "optional" ]]; then
-            echo "$name" >> "$build_dir/${scope}_flags_with_optional_args"
+            printf '%s\n' "$name" >> "$build_dir/${scope}_flags_with_optional_args"
         fi
         printf '%s\t%s\n' "$name" "$desc" >> "$build_dir/${scope}_flag_descriptions"
         printf '%s\t%s\n' "$name" "$arg_type" >> "$build_dir/${scope}_flag_arg_types"
@@ -681,12 +770,14 @@ _CLAUDE_KNOWN_MODELS=(
     claude-fable-5-2
     claude-fable-5-1
     claude-fable-5
+    claude-opus-5-6
     claude-opus-5-5
     claude-opus-5
     claude-opus-4-8
     claude-opus-4-7
     claude-opus-4-6
     claude-opus-4-5-20251101
+    claude-sonnet-5-6
     claude-sonnet-5-5
     claude-sonnet-5
     claude-sonnet-4-6
@@ -764,7 +855,7 @@ _claude_complete_flag_arg() {
             _claude_preserve_order
             ;;
         --permission-mode)
-            COMPREPLY=( $(compgen -W "acceptEdits auto bypassPermissions default dontAsk plan" -- "$cur") )
+            COMPREPLY=( $(compgen -W "acceptEdits auto bypassPermissions default dontAsk manual plan" -- "$cur") )
             ;;
         --output-format)
             COMPREPLY=( $(compgen -W "text json stream-json" -- "$cur") )
@@ -773,7 +864,7 @@ _claude_complete_flag_arg() {
             COMPREPLY=( $(compgen -W "text stream-json" -- "$cur") )
             ;;
         --effort)
-            COMPREPLY=( $(compgen -W "low medium high max" -- "$cur") )
+            COMPREPLY=( $(compgen -W "low medium high xhigh max" -- "$cur") )
             ;;
         --resume|-r)
             _claude_complete_sessions "$cur"
@@ -884,7 +975,7 @@ _claude_candidates_with_descriptions() {
         if [[ -n "${descs[$value]:-}" ]]; then
             printf '%s\t%s\n' "$value" "${descs[$value]}"
         else
-            echo "$value"
+            printf '%s\n' "$value"
         fi
     done < "$list_file"
 }

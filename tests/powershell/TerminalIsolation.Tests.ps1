@@ -182,7 +182,11 @@ switch (($args -join ' ')) {
     }
 
     It 'takes nothing from the stdin it was launched with' {
-        $stolen = if (Test-Path $script:StdinLog) { @(Get-Content $script:StdinLog) } else { @() }
+        # Only the typed-ahead text counts. .NET Framework, under Windows
+        # PowerShell 5.1, starts the input it redirects with a UTF-8 byte order
+        # mark when the console uses UTF-8, so a probe there can read that.
+        $read = if (Test-Path $script:StdinLog) { @(Get-Content $script:StdinLog) } else { @() }
+        $stolen = @($read | Where-Object { $_ -match 'TYPED-AHEAD' })
         $stolen -join ',' | Should -BeExactly ''
     }
 }

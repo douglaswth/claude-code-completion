@@ -9,6 +9,7 @@ Usage: claude [options] [command] [prompt]
 
 Options:
   --add-dir <directories...>     Additional directories
+  --agents <json-or-file>        Custom agents
   -c, --continue                 Continue most recent conversation
   --debug-file <file>            Debug output file
   --effort <level>               Effort level (low, medium, high)
@@ -66,8 +67,8 @@ Describe 'Flag argument completion' {
             'best', 'fable', 'fable[1m]', 'opus', 'opus[1m]', 'sonnet', 'sonnet[1m]',
             'haiku', 'opusplan', 'opusplan[1m]',
             'claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5',
-            'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8',
-            'claude-sonnet-5-5', 'claude-sonnet-5',
+            'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8',
+            'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5',
             'claude-haiku-5-5', 'claude-haiku-4-5-20251001'
         )
         $r = @(_ClaudeModelCandidates -WordToComplete '')
@@ -79,7 +80,7 @@ Describe 'Flag argument completion' {
         $r = @(_ClaudeModelCandidates -WordToComplete 'opus')
         ($r -join ',') | Should -Be (@(
             'opus', 'opus[1m]', 'opusplan', 'opusplan[1m]',
-            'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8',
+            'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8',
             'claude-opus-4-7', 'claude-opus-4-6', 'claude-opus-4-5-20251101'
         ) -join ',')
     }
@@ -124,6 +125,7 @@ Describe 'Flag argument completion' {
         $results = Get-CompletionText 'claude --permission-mode '
         $results | Should -Contain 'auto'
         $results | Should -Contain 'default'
+        $results | Should -Contain 'manual'
         $results | Should -Contain 'plan'
     }
 
@@ -139,6 +141,7 @@ Describe 'Flag argument completion' {
         $results | Should -Contain 'low'
         $results | Should -Contain 'medium'
         $results | Should -Contain 'high'
+        $results | Should -Contain 'xhigh'
         $results | Should -Contain 'max'
     }
 
@@ -158,6 +161,26 @@ Describe 'Flag argument completion' {
         $results = Get-CompletionText 'claude --model so'
         $results | Should -Contain 'sonnet'
         $results | Should -Not -Contain 'opus'
+    }
+}
+
+Describe 'Flags with no recorded argument type' {
+    # The recorded types cover bundled flags only. A flag that comes from
+    # --help and has no case of its own is not among them.
+    It 'offers files' {
+        _ClaudeLookupArgType -Flag '--agents' -Scope '_root' | Should -BeNullOrEmpty
+
+        $dir = Join-Path $TestDrive 'untyped'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Set-Content -Path (Join-Path $dir 'agents.json') -Value '{}'
+        Push-Location $dir
+        try {
+            $results = @(Get-CompletionText 'claude --agents ag')
+            $results.Count | Should -Be 1
+            Split-Path -Leaf $results[0] | Should -Be 'agents.json'
+        } finally {
+            Pop-Location
+        }
     }
 }
 

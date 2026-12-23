@@ -7,7 +7,18 @@ BeforeAll {
     . $PSScriptRoot/TestHelper.ps1
     Initialize-ClaudeTests
 
-    New-MockClaude @{
+    $twinPage = @'
+Usage: claude twin <command> [options]
+
+Commands:
+  run               Prints this page again
+  own               Has a page of its own
+
+Options:
+  --twin-key <path> Key shared by every subcommand
+'@
+
+    $responses = @{
         '--version' = '1.0.0 (Claude Code)'
         '--help' = @'
 Usage: claude [options] [command] [prompt]
@@ -20,6 +31,7 @@ Commands:
   deep                           Four-level nesting probe
   mcp                            Configure MCP servers
   plugin                         Manage plugins
+  twin                           Prints one page for several commands
 '@
         'plugin --help' = @'
 Usage: claude plugin [options] [command]
@@ -132,7 +144,24 @@ Options:
   -h, --help            Display help
   --bottom-flag         A flag only the deepest node has
 '@
+        'twin --help' = $twinPage
+        'twin run --help' = $twinPage
+        'twin run own --help' = $twinPage
+        'twin own --help' = @'
+Usage: claude twin own [options] [command]
+
+Commands:
+  run               Prints this page again
+  own               Has a page of its own
+
+Options:
+  --own-flag        A flag only this page lists
+'@
     }
+    # The root page again, for a bundled name this CLI does not know.
+    $responses['gone-runner --help'] = $responses['--help']
+    $responses['gone-runner plugin --help'] = $responses['--help']
+    New-MockClaude $responses
 
     $env:XDG_CACHE_HOME = $TestDrive
 
@@ -140,6 +169,7 @@ Options:
     # and a later assignment would not be seen by it.
     $script:ClaudeExtraSubcommands = @(
         [pscustomobject]@{ Name='hidden-runner'; Description='Run a hidden runner' }
+        [pscustomobject]@{ Name='gone-runner'; Description='A bundled name this CLI does not know' }
     )
 }
 
@@ -256,14 +286,48 @@ Describe 'Pruning' {
     }
 }
 
-Describe 'Probe concurrency' {
-    It 'is twice the core count' {
-        _ClaudeProbeConcurrency -Cores 4 | Should -Be 8
+Describe 'Help pages repeated from the parent' {
+    # Some commands print their parent's page for `--help`. That page
+    # describes the parent, so its Commands: section must not be read as the
+    # child's own.
+
+    It 'offers no subcommands for a repeated page' {
+        Get-CompletionText 'claude twin run ' | Should -BeNullOrEmpty
     }
 
-    It 'floors at two' {
+    It 'keeps the flags of a repeated page' {
+        Get-CompletionText 'claude twin run -' | Should -Contain '--twin-key'
+    }
+
+    It 'keeps the same subcommands listed on a different page' {
+        # Only the whole page counts: a group that happens to list the same
+        # names as its parent still has a page of its own.
+        $results = Get-CompletionText 'claude twin own '
+        $results | Should -Contain 'run'
+        $results | Should -Contain 'own'
+    }
+
+    It 'stops the walk at a repeated page' {
+        Get-CompletionText 'claude twin ' | Out-Null
+        Join-Path (_ClaudeCacheDir) 'twin_run_flags' | Should -Exist
+        Join-Path (_ClaudeCacheDir) 'twin_run_own_flags' | Should -Not -Exist
+    }
+
+    It 'does not repeat the root under an unknown bundled subcommand' {
+        # An older CLI answers `--help` for a name it lacks with the root page.
+        Get-CompletionText 'claude gone-runner ' | Should -BeNullOrEmpty
+        Join-Path (_ClaudeCacheDir) 'gone-runner_plugin_flags' | Should -Not -Exist
+    }
+}
+
+Describe 'Probe concurrency' {
+    It 'is the core count' {
+        _ClaudeProbeConcurrency -Cores 4 | Should -Be 4
+    }
+
+    It 'floors at one' {
         # A single-core container must not launch eight Node processes.
-        _ClaudeProbeConcurrency -Cores 1 | Should -Be 2
+        _ClaudeProbeConcurrency -Cores 1 | Should -Be 1
     }
 
     It 'caps at sixteen' {
@@ -272,14 +336,14 @@ Describe 'Probe concurrency' {
     }
 
     It 'detects a positive core count' {
-        _ClaudeProbeConcurrency | Should -BeGreaterOrEqual 2
+        _ClaudeProbeConcurrency | Should -BeGreaterOrEqual 1
     }
 
     It 'clamps a zero core count' {
         # NUMBER_OF_PROCESSORS is an ordinary environment variable that
         # detection only checks for digits, so 0 can reach here — and an
         # unclamped 0 divides by zero in the bash build loop's throttle.
-        _ClaudeProbeConcurrency -Cores 0 | Should -Be 2
+        _ClaudeProbeConcurrency -Cores 0 | Should -Be 1
     }
 }
 

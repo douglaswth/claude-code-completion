@@ -261,3 +261,29 @@ function test_plugin_subcommand_descriptions_map_first_alias_name() {
     # to the first alias name, matching what the name parser extracts.
     assert_file_contains "$CACHE_DIR/plugin_subcommand_descriptions" $'install\tInstall a plugin'
 }
+
+function test_flag_parsers_keep_short_flags_that_echo_reads_as_options() {
+    # `echo -n`, `echo -e` and `echo -E` take the flag as echo's own option and
+    # never print it, which dropped -n (short for --name) from the cache.
+    local required='  -n, --name <name>    Set a display name'
+    local optional='  -e, --env [value]    Set a variable'
+    assert_equals $'-n\n--name' "$(_claude_parse_flags <<< "$required")"
+    assert_equals $'-n\n--name' "$(_claude_parse_flags_with_args <<< "$required")"
+    assert_equals $'-e\n--env' "$(_claude_parse_flags_with_optional_args <<< "$optional")"
+}
+
+function test_candidate_without_description_keeps_a_flag_that_echo_reads_as_an_option() {
+    local list
+    list="$(mktemp)"
+    printf '%s\n' -n > "$list"
+    assert_equals "-n" "$(_claude_candidates_with_descriptions "$list" "-" /nonexistent)"
+    rm -f "$list"
+}
+
+function test_flag_description_after_the_minimum_gap() {
+    # The longest entry in a help page is only two spaces from its description.
+    assert_equals $'-h\tDisplay help\n--help\tDisplay help' \
+        "$(_claude_parse_flag_descriptions <<< '  -h, --help  Display help')"
+    assert_equals $'--json\tOutput JSON' \
+        "$(_claude_parse_flag_descriptions <<< '  --json  Output JSON')"
+}

@@ -4,7 +4,7 @@
 # Cache schema version. Bump on any change to bundled-flag data, sidecar
 # file format, or cache layout. Bumps invalidate existing caches for the
 # same CLI version.
-$script:ClaudeCacheVersion = 12
+$script:ClaudeCacheVersion = 13
 
 # Maximum concurrent `claude ... --help` probes during a cache build. Each is
 # a Node cold start, so the per-level fan-out is batched rather than unbounded.
@@ -12,11 +12,15 @@ $script:ClaudeCacheVersion = 12
 # _ClaudeProbeConcurrency; set it to pin a value (the test suite does).
 $script:ClaudeProbeConcurrency = $null
 
+# How long a probe that has printed something may stay silent before it counts
+# as stuck and is stopped. See _ClaudeReadHelp.
+$script:ClaudeProbeQuietSeconds = 5
+
 # Safety valve on the command-tree walk. Nothing in the CLI approaches this;
 # it exists so a pathological help output can never spin the build forever.
 $script:ClaudeMaxDepth = 6
 
-# Bundled flags last extended through CHANGELOG version: 2.1.321
+# Bundled flags last extended through CHANGELOG version: 2.1.354
 # (The skill at .claude/skills/refresh-bundled-flags/ updates this marker.)
 #
 # Each entry has fields: Scope, Name, TakesArg, ArgType, Description
@@ -39,6 +43,7 @@ $script:ClaudeMaxDepth = 6
 $script:ClaudeExtraSubcommands = @(
     [pscustomobject]@{ Name='daemon'; Description='Manage the background session daemon' }
     [pscustomobject]@{ Name='remote-control'; Description='Control local sessions from claude.ai/code or the Claude mobile app' }
+    [pscustomobject]@{ Name='self-hosted-agent-proxy'; Description='Run the self-hosted agent proxy (Linux only)' }
     [pscustomobject]@{ Name='self-hosted-runner'; Description='Run a self-hosted Claude Code runner' }
 )
 
@@ -51,6 +56,7 @@ $script:ClaudeExtraFlags = @(
     [pscustomobject]@{ Scope='_root'; Name='--bg'; TakesArg='none'; ArgType='none'; Description='Run the session in the background' }
     [pscustomobject]@{ Scope='_root'; Name='--capacity'; TakesArg='required'; ArgType='unknown'; Description='Max concurrent sessions for --remote-control' }
     [pscustomobject]@{ Scope='_root'; Name='--channels'; TakesArg='required'; ArgType='unknown'; Description='Approved channel servers for this session' }
+    [pscustomobject]@{ Scope='_root'; Name='--correlation-id'; TakesArg='required'; ArgType='unknown'; Description='ID passed to the self-hosted runner spawn-runner hook (with --environment)' }
     [pscustomobject]@{ Scope='_root'; Name='--cowork'; TakesArg='none'; ArgType='none'; Description='Enable co-worker mode (user-scope only)' }
     [pscustomobject]@{ Scope='_root'; Name='--create-session-in-dir'; TakesArg='none'; ArgType='none'; Description='Pre-create a session in the current directory (--remote-control)' }
     [pscustomobject]@{ Scope='_root'; Name='--dangerously-load-development-channels'; TakesArg='none'; ArgType='none'; Description='Allow loading MCP channel servers not on the approved allowlist' }
@@ -59,6 +65,7 @@ $script:ClaudeExtraFlags = @(
     [pscustomobject]@{ Scope='_root'; Name='--handle-uri'; TakesArg='required'; ArgType='unknown'; Description='Handle a URI (used by OS protocol handler registration)' }
     [pscustomobject]@{ Scope='_root'; Name='--max-thinking-tokens'; TakesArg='required'; ArgType='unknown'; Description='Maximum thinking tokens budget' }
     [pscustomobject]@{ Scope='_root'; Name='--max-turns'; TakesArg='required'; ArgType='unknown'; Description='Maximum agentic turns in non-interactive mode (only with --print)' }
+    [pscustomobject]@{ Scope='_root'; Name='--metadata'; TakesArg='required'; ArgType='unknown'; Description='Label the session for the spawn-runner hook, as key=value (with --environment)' }
     [pscustomobject]@{ Scope='_root'; Name='--multi-turn'; TakesArg='none'; ArgType='none'; Description='Enable multi-turn conversation mode' }
     [pscustomobject]@{ Scope='_root'; Name='--multi-turn-context'; TakesArg='required'; ArgType='unknown'; Description='Context for multi-turn mode' }
     [pscustomobject]@{ Scope='_root'; Name='--multi-turn-model'; TakesArg='required'; ArgType='unknown'; Description='Model override for multi-turn mode' }
@@ -75,6 +82,7 @@ $script:ClaudeExtraFlags = @(
     [pscustomobject]@{ Scope='_root'; Name='--teleport'; TakesArg='optional'; ArgType='unknown'; Description='Resume a teleport session, optionally specify session ID' }
     [pscustomobject]@{ Scope='_root'; Name='--thinking'; TakesArg='required'; ArgType='choice:enabled,adaptive,disabled'; Description='Thinking mode: enabled (adaptive) or disabled' }
     [pscustomobject]@{ Scope='_root'; Name='--thinking-display'; TakesArg='required'; ArgType='unknown'; Description='Control how thinking content is displayed' }
+    [pscustomobject]@{ Scope='remote-control'; Name='--only-plugins'; TakesArg='required'; ArgType='unknown'; Description='Share only the named claude.ai plugins (comma-separated)' }
 )
 
 function global:_ClaudeVersion {
@@ -140,9 +148,10 @@ function global:_ClaudeProbeConcurrency {
     # logical processors (hyperthreads included) on Windows PowerShell 5.1 and
     # PowerShell 7+, on every platform, and honours container CPU limits.
     #
-    # Probes are CPU-bound Node cold starts with some process-spawn I/O, so
-    # mild oversubscription helps. A very wide machine is still capped, since
-    # each probe costs real memory.
+    # One per core. Probes are CPU-bound Node cold starts, so running more at
+    # once only adds memory, about 360 MB each: on a four-core router, eight
+    # took as long per probe as four and left 84 MB free instead of 1140 MB.
+    # A very wide machine is still capped for the same reason.
     # Mirrors _claude_probe_concurrency in claude.bash.
     # -1 rather than 0 marks "not supplied", so an explicit 0 clamps to one
     # core exactly as it does in claude.bash instead of silently re-detecting.
@@ -150,7 +159,7 @@ function global:_ClaudeProbeConcurrency {
     if ($Cores -lt 0) { $Cores = [Environment]::ProcessorCount }
     # Clamp the core count, not the result — mirrors _claude_probe_concurrency.
     if ($Cores -lt 1) { $Cores = 1 }
-    $concurrency = $Cores * 2
+    $concurrency = $Cores
     if ($concurrency -gt 16) { $concurrency = 16 }
     return $concurrency
 }
@@ -193,6 +202,68 @@ function global:_ClaudeParseNode {
     Set-Content -Path (Join-Path $BuildDir "${Key}_subcommand_descriptions") -Value @(_ClaudeParseSubcommandDescriptions -HelpLines $HelpLines)
 }
 
+function global:_ClaudeReadHelp {
+    # Run one help probe and return the lines of its page.
+    #
+    # Some versions print a help page and never exit (2.1.283 does it for
+    # `claude remote-control --help` in any git repository), and waiting for
+    # the process would block the TAB forever. A probe is stuck once it has
+    # printed something and then added nothing for -QuietSeconds; it is stopped
+    # and the page it printed is used. One that has printed nothing is only
+    # slow, which can mean over a minute on a small machine, so it is never
+    # stopped. Mirrors _claude_wait_for_probes in claude.bash.
+    #
+    # Stopping a probe takes a process of its own, so this needs the path of an
+    # executable. Without one (`claude` is a function or a .ps1) the probe runs
+    # as an ordinary command, with no such check.
+    #
+    # The parallel build runs this body in a runspace that has none of this
+    # script's functions or variables, so it must not use any.
+    param([string]$Exe, [string[]]$Words = @(), [int]$QuietSeconds = 5)
+    if (-not $Exe) {
+        return $null | claude @Words --help 2>$null
+    }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $Exe
+    # Command names never need quoting, and ArgumentList is missing on 5.1.
+    $info.Arguments = (@($Words) + '--help') -join ' '
+    $info.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($info)
+    try {
+        $process.StandardInput.Close()
+        # Drained so that a full pipe cannot block the probe.
+        $null = $process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        $page = New-Object System.IO.MemoryStream
+        $buffer = New-Object byte[] 65536
+        $quiet = $QuietSeconds * 1000
+        while ($true) {
+            $read = $process.StandardOutput.BaseStream.ReadAsync($buffer, 0, $buffer.Length)
+            $limit = if ($page.Length -gt 0) { $quiet } else { -1 }
+            $stuck = -not $read.Wait($limit)
+            if ($stuck -or $read.Result -eq 0) { break }
+            $page.Write($buffer, 0, $read.Result)
+        }
+        if ($stuck -or -not $process.WaitForExit($quiet)) {
+            # The whole tree, because on Windows `claude` may be a .cmd whose
+            # child is the process that is stuck.
+            if ($PSVersionTable.PSVersion.Major -ge 7) {
+                $process.Kill($true)
+            } else {
+                & taskkill.exe /T /F /PID $process.Id 2>$null | Out-Null
+            }
+        }
+        $text = [System.Text.Encoding]::UTF8.GetString($page.ToArray()).TrimEnd("`r", "`n")
+        if ($text) { $text -split "`r?`n" }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function global:_ClaudeBuildCache {
     $cacheDir = _ClaudeCacheDir
     # Build into a private staging dir, then publish atomically with a
@@ -207,7 +278,10 @@ function global:_ClaudeBuildCache {
     $rawDir = Join-Path $buildDir '.raw'
     New-Item -ItemType Directory -Path $rawDir -Force | Out-Null
 
-    $rootHelp = $null | claude --help 2>$null
+    $claude = Get-Command claude -ErrorAction SilentlyContinue
+    $exe = if ($null -ne $claude -and $claude.CommandType -eq 'Application') { $claude.Source } else { '' }
+    $quietSeconds = $script:ClaudeProbeQuietSeconds
+    $rootHelp = _ClaudeReadHelp -Exe $exe -QuietSeconds $quietSeconds
     Set-Content -Path (Join-Path $rawDir '_root') -Value $rootHelp
     Set-Content -Path (Join-Path $buildDir '_root_help') -Value $rootHelp
 
@@ -224,7 +298,7 @@ function global:_ClaudeBuildCache {
     # Cache keys are the command path joined by '_' (plugin_marketplace_flags).
     # That is unambiguous because claude's command names separate words with
     # '-' and never '_'.
-    $level = @([pscustomobject]@{ Key = '_root'; Path = '' })
+    $level = @([pscustomobject]@{ Key = '_root'; Path = ''; Parent = '' })
     $depth = 0
     $canParallel = _ClaudeCanProbeInParallel
     $concurrency = if ($null -ne $script:ClaudeProbeConcurrency) {
@@ -242,12 +316,25 @@ function global:_ClaudeBuildCache {
             if ((Get-Item $rawFile).Length -eq 0) { continue }
             $helpLines = @(Get-Content $rawFile)
             _ClaudeParseNode -BuildDir $buildDir -Key $node.Key -HelpLines $helpLines
+            # A page identical to the parent's *is* the parent's page: some
+            # commands print it for every child, and an older CLI prints the
+            # root page for a bundled name it lacks. Its flags are worth
+            # keeping, but its Commands: section lists the parent's children,
+            # and following it would repeat them at every level below.
+            if ($node.Parent) {
+                $parentLines = @(Get-Content (Join-Path $rawDir $node.Parent))
+                if (($helpLines -join "`n") -ceq ($parentLines -join "`n")) {
+                    Set-Content -Path (Join-Path $buildDir "$($node.Key)_subcommands") -Value @()
+                    Set-Content -Path (Join-Path $buildDir "$($node.Key)_subcommand_descriptions") -Value @()
+                    continue
+                }
+            }
             foreach ($name in @(_ClaudeParseSubcommands -HelpLines $helpLines)) {
                 if ([string]::IsNullOrWhiteSpace($name)) { continue }
                 if (-not (_ClaudeNodeIsProbeable -Name $name)) { continue }
                 $childKey = if ($node.Key -eq '_root') { $name } else { "$($node.Key)_$name" }
                 $childPath = if ($node.Path) { "$($node.Path) $name" } else { $name }
-                [void]$next.Add([pscustomobject]@{ Key = $childKey; Path = $childPath })
+                [void]$next.Add([pscustomobject]@{ Key = $childKey; Path = $childPath; Parent = $node.Key })
             }
 
             # Hidden subcommands are children of the root and of nothing else.
@@ -261,22 +348,24 @@ function global:_ClaudeBuildCache {
                     Add-Content -Path $rootSubFile -Value $extra.Name
                     Add-Content -Path (Join-Path $buildDir '_root_subcommand_descriptions') `
                         -Value "$($extra.Name)`t$($extra.Description)"
-                    [void]$next.Add([pscustomobject]@{ Key = $extra.Name; Path = $extra.Name })
+                    [void]$next.Add([pscustomobject]@{ Key = $extra.Name; Path = $extra.Name; Parent = $node.Key })
                 }
             }
         }
 
         if ($next.Count -gt 0) {
             if ($canParallel) {
+                $readHelp = ${function:_ClaudeReadHelp}.ToString()
                 $next | ForEach-Object -ThrottleLimit $concurrency -Parallel {
                     $words = @($_.Path -split ' ' | Where-Object { $_ })
-                    $out = $null | & claude @words --help 2>$null
+                    $probe = [scriptblock]::Create($using:readHelp)
+                    $out = & $probe -Exe $using:exe -Words $words -QuietSeconds $using:quietSeconds
                     Set-Content -Path (Join-Path $using:rawDir $_.Key) -Value $out
                 }
             } else {
                 foreach ($node in $next) {
                     $words = @($node.Path -split ' ' | Where-Object { $_ })
-                    $out = $null | claude @words --help 2>$null
+                    $out = _ClaudeReadHelp -Exe $exe -Words $words -QuietSeconds $quietSeconds
                     Set-Content -Path (Join-Path $rawDir $node.Key) -Value $out
                 }
             }
@@ -435,13 +524,16 @@ function global:_ClaudeCompletionsWithTooltips {
 }
 
 function global:_ClaudeParseFlagDescriptions {
+    # Two or more spaces separate the flag, with its optional <value> or [value]
+    # placeholder, from the description. The longest entry on a page has exactly
+    # two, so the pattern must not ask for any whitespace beyond that gap.
     param([string[]]$HelpLines)
     foreach ($line in $HelpLines) {
-        if ($line -match '^\s{2}(-[a-zA-Z]),?\s+(--[a-zA-Z][-a-zA-Z]*)\s+.*?\s{2,}(\S.+)') {
+        if ($line -match '^\s{2}(-[a-zA-Z]),?\s+(--[a-zA-Z][-a-zA-Z]*).*?\s{2,}(\S.*)') {
             $desc = $Matches[3].TrimEnd()
             "$($Matches[1])`t$desc"
             "$($Matches[2])`t$desc"
-        } elseif ($line -match '^\s{2}(--[a-zA-Z][-a-zA-Z]*).*?\s{2,}(\S.+)') {
+        } elseif ($line -match '^\s{2}(--[a-zA-Z][-a-zA-Z]*).*?\s{2,}(\S.*)') {
             "$($Matches[1])`t$($Matches[2].TrimEnd())"
         }
     }
@@ -465,12 +557,14 @@ $script:_ClaudeKnownModels = @(
     'claude-fable-5-2',
     'claude-fable-5-1',
     'claude-fable-5',
+    'claude-opus-5-6',
     'claude-opus-5-5',
     'claude-opus-5',
     'claude-opus-4-8',
     'claude-opus-4-7',
     'claude-opus-4-6',
     'claude-opus-4-5-20251101',
+    'claude-sonnet-5-6',
     'claude-sonnet-5-5',
     'claude-sonnet-5',
     'claude-sonnet-4-6',
@@ -526,7 +620,7 @@ function global:_ClaudeCompleteFlagArg {
             }
         }
         '--permission-mode' {
-            @('acceptEdits', 'auto', 'bypassPermissions', 'default', 'dontAsk', 'plan') |
+            @('acceptEdits', 'auto', 'bypassPermissions', 'default', 'dontAsk', 'manual', 'plan') |
                 Where-Object { $_ -like "$WordToComplete*" } | ForEach-Object {
                     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
                 }
@@ -544,7 +638,7 @@ function global:_ClaudeCompleteFlagArg {
                 }
         }
         '--effort' {
-            @('low', 'medium', 'high', 'max') |
+            @('low', 'medium', 'high', 'xhigh', 'max') |
                 Where-Object { $_ -like "$WordToComplete*" } | ForEach-Object {
                     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
                 }

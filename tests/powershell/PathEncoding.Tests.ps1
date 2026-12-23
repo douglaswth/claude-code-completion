@@ -37,4 +37,19 @@ Describe 'Path encoding' {
             Remove-Item $linkDir -Force
         }
     }
+
+    It 'resolves a symlink with a relative target' -Skip:($IsWindows -or $PSVersionTable.PSVersion.Major -le 5) {
+        # FreeBSD links /home to usr/home, with no leading slash.
+        $realDir = Join-Path (Join-Path $TestDrive 'relative-real') 'project'
+        $linkDir = Join-Path $TestDrive 'relative-link'
+        New-Item -ItemType Directory -Path $realDir -Force | Out-Null
+        New-Item -ItemType SymbolicLink -Path $linkDir -Target 'relative-real' | Out-Null
+        try {
+            (Get-Item -LiteralPath $linkDir).LinkTarget | Should -Be 'relative-real'
+            _ClaudeResolveSymlinks (Join-Path $linkDir 'project') |
+                Should -Be (_ClaudeResolveSymlinks $realDir)
+        } finally {
+            Remove-Item $linkDir -Force
+        }
+    }
 }

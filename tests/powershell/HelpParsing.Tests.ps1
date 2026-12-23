@@ -59,6 +59,11 @@ Commands:
             $flags | Should -Contain '--print'
         }
 
+        It 'keeps -n, which bash once dropped' {
+            @(_ClaudeParseFlags -HelpLines @('  -n, --name <name>  Set a display name')) |
+                Should -Be @('-n', '--name')
+        }
+
         It 'extracts short flags' {
             $flags | Should -Contain '-c'
             $flags | Should -Contain '-p'
@@ -129,6 +134,20 @@ Commands:
 
         It 'extracts description for long-only flag' {
             $descriptions | Should -Contain "--add-dir`tAdditional directories"
+        }
+
+        It 'extracts a description that follows the minimum two-space gap' {
+            # The longest entry in a help page is only two spaces from its
+            # description, as -h, --help is on a page with no other flags.
+            @(_ClaudeParseFlagDescriptions -HelpLines @('  -h, --help  Display help')) |
+                Should -Be @("-h`tDisplay help", "--help`tDisplay help")
+            @(_ClaudeParseFlagDescriptions -HelpLines @('  --json  Output JSON')) |
+                Should -Be @("--json`tOutput JSON")
+        }
+
+        It 'does not take an argument placeholder for the description' {
+            @(_ClaudeParseFlagDescriptions -HelpLines @('  -n, --name <name>  Set a display name')) |
+                Should -Be @("-n`tSet a display name", "--name`tSet a display name")
         }
 
         It 'does not include non-flag lines' {
